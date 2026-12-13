@@ -6,182 +6,10 @@ ltc:
   	lightOS shell tools by redbuttontheare | v1.0
   
  bin/ar:
-  -- /bin/ar - Standard UNIX 'ar' archive utility for lightOS (ltc)
+  -- /bin/ar - Standard UNIX 'ar' archive utility for lightOS
+  -- Core logic lives in /lib/ar.lua
   local args = { ... }
-  
-  local MAGIC = "!<arch>\n"
-  local HEADER_SIZE = 60
-  
-  local function padRight(str, len)
- if #str >= len then
-
- return str:sub(1, len)
- end
- return str .. string.rep(" ", len - #str)
-  end
-  
-  local function trimRight(str)
- return (str:gsub("%s+$", ""))
-  end
-  
-  local function parseMode(modeStr)
- return tonumber(trimRight(modeStr), 8) or 420 -- 0644 default
-  end
-  
-  local function formatMode(mode)
- if type(mode) == "number" then
-
- return string.format("%o", mode)
- end
- return "100644"
-  end
-  
-  -- Read and parse all entries from an archive binary string
-  local function readArchive(data)
- if data:sub(1, #MAGIC) ~= MAGIC then
-
- return nil, "File format not recognized (missing !<arch> header)"
- end
-  
- local entries = {}
- local pos = #MAGIC + 1
- local len = #data
-  
- while pos + HEADER_SIZE - 1 <= len do
-
- local rawName = data:sub(pos, pos + 15)
-
- local mtime   = tonumber(trimRight(data:sub(pos + 16, pos + 27))) or 0
-
- local uid = tonumber(trimRight(data:sub(pos + 28, pos + 33))) or 0
-
- local gid = tonumber(trimRight(data:sub(pos + 34, pos + 39))) or 0
-
- local mode = parseMode(data:sub(pos + 40, pos + 47))
-
- local size = tonumber(trimRight(data:sub(pos + 48, pos + 57))) or 0
-
- local fmag = data:sub(pos + 58, pos + 59)
-  
-
- if fmag ~= "`\n" then
- return nil, "Malformed archive header at offset " .. pos
-
- end
-  
-
- pos = pos + HEADER_SIZE
-  
-
- local name = trimRight(rawName)
-
- local contentSize = size
-  
-
- -- Support BSD-style extended filenames (#1/len)
-
- if name:sub(1, 3) == "#1/" then
- local nameLen = tonumber(name:sub(4)) or 0
- name = data:sub(pos, pos + nameLen - 1):gsub("%z+$", "")
- pos = pos + nameLen
- contentSize = size - nameLen
-
- else
- -- Strip trailing slash used in SysV/GNU format
- name = name:gsub("/$", "")
-
- end
-  
-
- local content = data:sub(pos, pos + contentSize - 1)
-
- pos = pos + contentSize
-  
-
- -- 2-byte alignment padding
-
- if (size % 2) == 1 and pos <= len then
- pos = pos + 1
-
- end
-  
-
- entries[#entries + 1] = {
- name = name,
- mtime = mtime,
- uid = uid,
- gid = gid,
- mode = mode,
- content = content
-
- }
- end
-  
- return entries
-  end
-  
-  -- Serialize entries list into standard UNIX 'ar' binary format
-  local function buildArchive(entries)
- local out = { MAGIC }
-  
- for _, entry in ipairs(entries) do
-
- local name = fs.getName(entry.name)
-
- local content = entry.content
-
- local headerName
-
- local payload
-
- local totalSize
-  
-
- -- Use extended #1/ format if filename > 15 chars or contains spaces
-
- if #name > 15 or name:find(" ") then
- local paddedName = name
- if (#paddedName % 2) == 1 then
- paddedName = paddedName .. "\0"
- end
- headerName = padRight("#1/" .. tostring(#paddedName), 16)
- payload = paddedName .. content
- totalSize = #payload
-
- else
- headerName = padRight(name .. "/", 16)
- payload = content
- totalSize = #content
-
- end
-  
-
- local mtimeStr = padRight(tostring(entry.mtime or math.floor(os.epoch("utc") / 1000)), 12)
-
- local uidStr   = padRight(tostring(entry.uid or 0), 6)
-
- local gidStr   = padRight(tostring(entry.gid or 0), 6)
-
- local modeStr  = padRight(formatMode(entry.mode), 8)
-
- local sizeStr  = padRight(tostring(totalSize), 10)
-
- local fmag = "`\n"
-  
-
- out[#out + 1] = headerName .. mtimeStr .. uidStr .. gidStr .. modeStr .. sizeStr .. fmag
-
- out[#out + 1] = payload
-  
-
- if (totalSize % 2) == 1 then
- out[#out + 1] = "\n"
-
- end
- end
-  
- return table.concat(out)
-  end
+  local ar = dofile("/lib/ar.lua")
   
   local function printUsage()
  print("Usage: ar <flags> <archive.a> [files...]")
@@ -194,16 +22,6 @@ ltc:
  print("  c   Create archive silently")
  print("  y   Overwrite files automatically & suppress output")
  print("Example: ar xy libcore.a")
-  end
-  
-  -- Export as library if loaded via dofile("/bin/ar")
-  if #args == 0 and debug and debug.getinfo(2) then
- return {
-
- readArchive = readArchive,
-
- buildArchive = buildArchive
- }
   end
   
   if #args < 2 then
@@ -245,46 +63,71 @@ ltc:
  silentCreate = true
   end
   
-  if not op then
+  local function err(msg)
  if not autoYes then
 
- printError("ar: no operation specified (use r, t, x, or d)")
+ printError(msg)
  end
+  end
+  
+  if not op then
+ err("ar: no operation specified (use r, t, x, or d)")
  return
+  end
+  
+  -- File metadata (CC:Tweaked has fs.attributes; fs.stat may exist on lightOS)
+  local function statFile(path)
+ local st
+ if fs.attributes then
+
+ local ok, res = pcall(fs.attributes, path)
+
+ if ok and type(res) == "table" then st = res end
+ end
+ if not st and fs.stat then
+
+ local ok, res = pcall(fs.stat, path)
+
+ if ok and type(res) == "table" then st = res end
+ end
+ st = st or {}
+  
+ local m = st.mtime or st.modified or st.modification
+ if m then
+
+ -- some versions report milliseconds
+
+ m = (m > 1e11) and math.floor(m / 1000) or math.floor(m)
+ else
+
+ m = math.floor(os.epoch("utc") / 1000)
+ end
+  
+ return {
+
+ mtime = m,
+
+ uid = st.uid or 0,
+
+ gid = st.gid or 0,
+
+ mode = st.mode or 420
+ }
   end
   
   -- Load existing archive if available
   local entries = {}
   if fs.exists(archivePath) then
- local f = fs.open(archivePath, "rb")
- if not f then
-
- if not autoYes then
- printError("ar: cannot open " .. archivePath)
-
- end
-
- return
- end
- local data = f.readAll()
- f.close()
-  
- local parsed, err = readArchive(data)
+ local parsed, perr = ar.readFile(archivePath)
  if not parsed then
 
- if not autoYes then
- printError("ar: " .. tostring(err))
-
- end
+ err("ar: " .. tostring(perr))
 
  return
  end
  entries = parsed
   elseif op ~= "r" then
- if not autoYes then
-
- printError("ar: " .. archivePath .. ": No such file")
- end
+ err("ar: " .. archivePath .. ": No such file")
  return
   elseif not silentCreate then
  print("ar: creating " .. archivePath)
@@ -317,33 +160,40 @@ ltc:
  for _, entry in ipairs(entries) do
 
  if not hasFilter or filter[entry.name] then
- local outPath = shell and shell.resolve(entry.name) or entry.name
- local canWrite = true
+ if not ar.isSafeName(entry.name) then
+ err("ar: skipping unsafe name '" .. tostring(entry.name) .. "'")
+ else
+ local outPath = shell and shell.resolve(entry.name) or entry.name
+ local canWrite = true
   
- if fs.exists(outPath) and not autoYes then
- write("ar: overwrite '" .. entry.name .. "'? [y/N/a]: ")
- local ans = read():lower()
- if ans == "a" then
- autoYes = true
- verbose = false
- elseif ans ~= "y" and ans ~= "yes" then
+ if fs.exists(outPath) and fs.isDir(outPath) then
+ err("ar: cannot overwrite directory '" .. entry.name .. "'")
  canWrite = false
+ elseif fs.exists(outPath) and not autoYes then
+ write("ar: overwrite '" .. entry.name .. "'? [y/N/a]: ")
+ local ans = (read() or ""):lower()
+ if ans == "a" then
+ autoYes = true
+ verbose = false
+ elseif ans ~= "y" and ans ~= "yes" then
+ canWrite = false
+ end
  end
- end
   
- if canWrite then
- local f = fs.open(outPath, "wb")
- if f then
- f.write(entry.content)
- f.close()
- if fs.chmod and entry.mode then
- pcall(fs.chmod, outPath, entry.mode)
+ if canWrite then
+ local f = fs.open(outPath, "wb")
+ if f then
+ f.write(entry.content)
+ f.close()
+ if fs.chmod and entry.mode then
+ pcall(fs.chmod, outPath, entry.mode)
+ end
+ if verbose then
+ print("x - " .. entry.name)
+ end
+ else
+ err("ar: failed to write " .. entry.name)
  end
- if verbose then
- print("x - " .. entry.name)
- end
- elseif not autoYes then
- printError("ar: failed to write " .. entry.name)
  end
  end
 
@@ -353,10 +203,7 @@ ltc:
   elseif op == "r" then
  if #args < 3 then
 
- if not autoYes then
- printError("ar: no input files specified")
-
- end
+ err("ar: no input files specified")
 
  return
  end
@@ -372,9 +219,16 @@ ltc:
  local filePath = shell and shell.resolve(args[i]) or args[i]
 
  if not fs.exists(filePath) or fs.isDir(filePath) then
- if not autoYes then
- printError("ar: " .. args[i] .. ": No such file")
- end
+ err("ar: " .. args[i] .. ": No such file")
+ return
+
+ end
+  
+
+ local baseName = fs.getName(filePath)
+
+ if not ar.isSafeName(baseName) then
+ err("ar: invalid file name: " .. baseName)
  return
 
  end
@@ -382,21 +236,25 @@ ltc:
 
  local f = fs.open(filePath, "rb")
 
+ if not f then
+ err("ar: cannot read " .. args[i])
+ return
+
+ end
+
  local content = f.readAll()
 
  f.close()
   
 
- local baseName = fs.getName(filePath)
-
- local stat = fs.stat and fs.stat(filePath) or {}
+ local st = statFile(filePath)
 
  local newEntry = {
  name = baseName,
- mtime = stat.mtime or math.floor(os.epoch("utc") / 1000),
- uid = stat.uid or 0,
- gid = stat.gid or 0,
- mode = stat.mode or 420,
+ mtime = st.mtime,
+ uid = st.uid,
+ gid = st.gid,
+ mode = st.mode,
  content = content
 
  }
@@ -414,19 +272,13 @@ ltc:
  end
  end
   
- local binary = buildArchive(entries)
- local fOut = fs.open(archivePath, "wb")
- if not fOut then
+ local ok, werr = ar.writeFile(archivePath, entries)
+ if not ok then
 
- if not autoYes then
- printError("ar: cannot write " .. archivePath)
-
- end
+ err("ar: " .. tostring(werr))
 
  return
  end
- fOut.write(binary)
- fOut.close()
   
   elseif op == "d" then
  local toDelete = {}
@@ -447,16 +299,14 @@ ltc:
  end
  end
   
- local binary = buildArchive(kept)
- local fOut = fs.open(archivePath, "wb")
- if fOut then
+ local ok, werr = ar.writeFile(archivePath, kept)
+ if not ok then
 
- fOut.write(binary)
+ err("ar: " .. tostring(werr))
 
- fOut.close()
+ return
  end
   end
-  
  bin/find:
   -- /lightOS/bin/find.lua (ltc)
   local args = { ... }
