@@ -7,7 +7,7 @@ pkg addrepo https://githubusercontent.com/redbuttontheare/lightOS-ltc/main/packa
 ```
 ## To install all packages run
 ```lua
-pkg addrepo https://githubusercontent.com/redbuttontheare/lightOS-ltc/main/packages && pkg install ltc-tools
+pkg addrepo https://githubusercontent.com/redbuttontheare/lightOS-ltc/main/packages && pkg install ltc
 ```
 
 ## If you want see all ltc project visit to [LTC Projects List](https://github.com/redbuttontheare/lightOS-ltc/blob/main/ltc-projects-list.md)
