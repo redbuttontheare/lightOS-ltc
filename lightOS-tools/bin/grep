@@ -1,0 +1,154 @@
+-- /lightOS/bin/grep.lua (ltc)
+local args = { ... }
+
+local function printUsage()
+    print("Usage: grep [-rinvF] <pattern> <file_or_dir> [...]")
+end
+
+local recursive = false
+local ignoreCase = false
+local showLineNum = false
+local invertMatch = false
+local fixedStrings = false
+local positional = {}
+
+for _, arg in ipairs(args) do
+    if arg == "-h" or arg == "--help" then
+        printUsage()
+        return
+    elseif arg:sub(1, 1) == "-" and #arg > 1 then
+        for c in arg:sub(2):gmatch(".") do
+            if c == "r" then recursive = true
+            elseif c == "i" then ignoreCase = true
+            elseif c == "n" then showLineNum = true
+            elseif c == "v" then invertMatch = true
+            elseif c == "F" then fixedStrings = true
+            else
+                printError("grep: invalid option -- '" .. c .. "'")
+                return
+            end
+        end
+    else
+        table.insert(positional, arg)
+    end
+end
+
+if #positional < 2 then
+    printError("grep: missing pattern or target operand")
+    printUsage()
+    return
+end
+
+local rawPattern = positional[1]
+local targets = {}
+for i = 2, #positional do
+    table.insert(targets, positional[i])
+end
+
+local function escapeLuaPattern(str)
+    return str:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+end
+
+local searchPattern = fixedStrings and escapeLuaPattern(rawPattern) or rawPattern
+if ignoreCase then
+    searchPattern = searchPattern:lower()
+end
+
+local function resolvePath(p)
+    if p:sub(1, 1) == "/" then return fs.combine("", p) end
+    local cwd = shell and shell.dir() or ""
+    return fs.combine(cwd, p)
+end
+
+local isColor = term.isColor and term.isColor()
+local function setColor(c)
+    if isColor then term.setTextColor(c) end
+end
+
+local showFilename = (#targets > 1) or recursive
+
+local function searchFile(realPath, displayPath)
+    local h = fs.open(realPath, "r")
+    if not h then
+        printError("grep: " .. displayPath .. ": Permission denied")
+        return
+    end
+
+    local lineNum = 0
+    while true do
+        local line = h.readLine()
+        if not line then break end
+        lineNum = lineNum + 1
+
+        local hay = ignoreCase and line:lower() or line
+        local ok, s, e = pcall(string.find, hay, searchPattern)
+        if not ok then
+            h.close()
+            printError("grep: invalid pattern: " .. tostring(s))
+            os.exit()
+        end
+
+        local matched = (s ~= nil)
+        if invertMatch then matched = not matched end
+
+        if matched then
+            if showFilename then
+                setColor(colors.magenta)
+                term.write(displayPath)
+                setColor(colors.cyan)
+                term.write(":")
+            end
+            if showLineNum then
+                setColor(colors.lime)
+                term.write(tostring(lineNum))
+                setColor(colors.cyan)
+                term.write(":")
+            end
+
+            setColor(colors.white)
+            if not invertMatch and s and e and isColor then
+                term.write(line:sub(1, s - 1))
+                setColor(colors.red)
+                term.write(line:sub(s, e))
+                setColor(colors.white)
+                print(line:sub(e + 1))
+            else
+                print(line)
+            end
+        end
+    end
+    h.close()
+end
+
+local function processTarget(realPath, displayPath)
+    if not fs.exists(realPath) then
+        printError("grep: " .. displayPath .. ": No such file or directory")
+        return
+    end
+
+    if fs.isDir(realPath) then
+        if not recursive then
+            printError("grep: " .. displayPath .. ": Is a directory")
+            return
+        end
+        local ok, list = pcall(fs.list, realPath)
+        if ok and list then
+            table.sort(list)
+            for _, item in ipairs(list) do
+                if item:sub(1, 1) ~= "." then
+                    local nextReal = fs.combine(realPath, item)
+                    local nextDisp = (displayPath == "/" or displayPath == "")
+                        and ("/" .. item)
+                        or (displayPath .. "/" .. item)
+                    processTarget(nextReal, nextDisp)
+                end
+            end
+        end
+    else
+        searchFile(realPath, displayPath)
+    end
+end
+
+for _, t in ipairs(targets) do
+    processTarget(resolvePath(t), t)
+end
