@@ -1266,6 +1266,388 @@ ltc:
  formatStats(totalL, totalW, totalC, "total")
   end
   
+ lib/ar.lua:
+  -- /lib/ar.lua - UNIX 'ar' archive library for lightOS (ltc)
+  --
+  -- Usage:
+  --   local ar = dofile("/lib/ar.lua")
+  --   local entries, err = ar.readFile("/lib/drivermgrlib.a")
+  --   local ok, err = ar.writeFile("/lib/out.a", entries)
+  --   local load	 = ar.loader("/lib/drivermgrlib.a")
+  --   local usb
+ = load("drivermgrlib.usb")
+  --
+  -- Entry format: { name, mtime, uid, gid, mode, content }
+  -- Archives are flat: names must not contain '/' or '\'.
+  
+  local ar = {}
+  
+  local MAGIC = "!<arch>\n"
+  local HEADER_SIZE = 60
+  local S_IFREG = 32768 -- 010, regular file bit used by GNU ar ("100644")
+  
+  local function padRight(str, len)
+ if #str >= len then
+
+ return str:sub(1, len)
+ end
+ return str .. string.rep(" ", len - #str)
+  end
+  
+  local function trimRight(str)
+ return (str:gsub("%s+$", ""))
+  end
+  
+  local function parseMode(modeStr)
+ return tonumber(trimRight(modeStr), 8) or 420 -- 0644 default
+  end
+  
+  local function formatMode(mode)
+ mode = tonumber(mode) or 420
+ if mode < S_IFREG then
+
+ mode = mode + S_IFREG
+ end
+ return string.format("%o", mode)
+  end
+  
+  local function makeHeader(name, mtime, uid, gid, mode, size)
+ return padRight(name, 16)
+
+ .. padRight(tostring(math.floor(mtime)), 12)
+
+ .. padRight(tostring(uid), 6)
+
+ .. padRight(tostring(gid), 6)
+
+ .. padRight(mode, 8)
+
+ .. padRight(tostring(size), 10)
+
+ .. "`\n"
+  end
+  
+  -- Entry names must be plain file names (protects against path traversal on extract)
+  function ar.isSafeName(name)
+ return type(name) == "string"
+
+ and name ~= ""
+
+ and name ~= "."
+
+ and name ~= ".."
+
+ and not name:find("[/\\%z]")
+
+ and not name:find("..", 1, true)
+  end
+  
+  -- Parse an archive binary string. Supports:
+  --   * GNU/SysV format ("name/" + "//" long-name table, "/N" references)
+  --   * BSD format ("#1/len" extended names)
+  -- Symbol tables ("/", "/SYM64/", "__.SYMDEF*") are skipped.
+  function ar.readArchive(data)
+ if data:sub(1, #MAGIC) ~= MAGIC then
+
+ return nil, "File format not recognized (missing !<arch> header)"
+ end
+  
+ local entries = {}
+ local nameTable = nil
+ local pos = #MAGIC + 1
+ local len = #data
+  
+ while pos + HEADER_SIZE - 1 <= len do
+
+ local rawName = trimRight(data:sub(pos, pos + 15))
+
+ local mtime   = tonumber(trimRight(data:sub(pos + 16, pos + 27))) or 0
+
+ local uid = tonumber(trimRight(data:sub(pos + 28, pos + 33))) or 0
+
+ local gid = tonumber(trimRight(data:sub(pos + 34, pos + 39))) or 0
+
+ local mode = parseMode(data:sub(pos + 40, pos + 47))
+
+ local size = tonumber(trimRight(data:sub(pos + 48, pos + 57)))
+
+ local fmag = data:sub(pos + 58, pos + 59)
+  
+
+ if fmag ~= "`\n" then
+ return nil, "Malformed archive header at offset " .. (pos - 1)
+
+ end
+
+ if not size or size < 0 then
+ return nil, "Invalid member size at offset " .. (pos - 1)
+
+ end
+  
+
+ pos = pos + HEADER_SIZE
+  
+
+ if pos + size - 1 > len then
+ return nil, "Truncated archive (member '" .. rawName .. "')"
+
+ end
+  
+
+ local body = data:sub(pos, pos + size - 1)
+
+ pos = pos + size
+  
+
+ -- 2-byte alignment padding
+
+ if (size % 2) == 1 then
+ pos = pos + 1
+
+ end
+  
+
+ local name = nil
+
+ local nameOffset = nil
+
+ local content = body
+
+ local skip = false
+  
+
+ if rawName == "//" then
+ nameTable = body
+ skip = true
+
+ elseif rawName == "/" or rawName == "/SYM64/" then
+ skip = true
+
+ elseif rawName:sub(1, 3) == "#1/" then
+ -- BSD-style extended filename
+ local nameLen = tonumber(rawName:sub(4)) or 0
+ if nameLen > size then
+ return nil, "Malformed extended name in archive"
+ end
+ name = (body:sub(1, nameLen):gsub("%z+$", ""))
+ content = body:sub(nameLen + 1)
+
+ elseif rawName:match("^/%d+$") then
+ -- GNU long name: offset into the "//" table
+ nameOffset = tonumber(rawName:sub(2))
+
+ else
+ name = (rawName:gsub("/$", ""))
+
+ end
+  
+
+ if name and name:sub(1, 9) == "__.SYMDEF" then
+ skip = true
+
+ end
+  
+
+ if not skip then
+ entries[#entries + 1] = {
+ name = name,
+ nameOffset = nameOffset,
+ mtime = mtime,
+ uid = uid,
+ gid = gid,
+ mode = mode,
+ content = content
+ }
+
+ end
+ end
+  
+ -- Resolve GNU long names
+ for _, entry in ipairs(entries) do
+
+ if entry.nameOffset then
+ if not nameTable then
+ return nil, "Long file name reference without a name table"
+ end
+ local first = entry.nameOffset + 1
+ local stop = nameTable:find("/\n", first, true) or nameTable:find("\n", first, true)
+ if not stop then
+ return nil, "Corrupt long file name table"
+ end
+ entry.name = nameTable:sub(first, stop - 1)
+ entry.nameOffset = nil
+
+ end
+ end
+  
+ return entries
+  end
+  
+  -- Serialize entries into GNU-compatible 'ar' format.
+  -- Names up to 15 characters are stored inline ("name/");
+  -- longer names go into the "//" name table (readable by Linux ar).
+  function ar.buildArchive(entries)
+ local out = { MAGIC }
+  
+ -- First pass: validate names and build the long-name table
+ local nameRefs = {}
+ local tableParts = {}
+ local tableSize = 0
+  
+ for i, entry in ipairs(entries) do
+
+ if not ar.isSafeName(entry.name) then
+ error("ar: unsafe or invalid entry name: " .. tostring(entry.name), 2)
+
+ end
+
+ if #entry.name > 15 then
+ nameRefs[i] = tableSize
+ local piece = entry.name .. "/\n"
+ tableParts[#tableParts + 1] = piece
+ tableSize = tableSize + #piece
+
+ end
+ end
+  
+ if tableSize > 0 then
+
+ out[#out + 1] = makeHeader("//", 0, 0, 0, "0", tableSize)
+
+ out[#out + 1] = table.concat(tableParts)
+
+ if (tableSize % 2) == 1 then
+ out[#out + 1] = "\n"
+
+ end
+ end
+  
+ -- Second pass: members
+ for i, entry in ipairs(entries) do
+
+ local content = entry.content or ""
+
+ local headerName
+
+ if nameRefs[i] then
+ headerName = "/" .. tostring(nameRefs[i])
+
+ else
+ headerName = entry.name .. "/"
+
+ end
+  
+
+ out[#out + 1] = makeHeader(
+ headerName,
+ entry.mtime or math.floor(os.epoch("utc") / 1000),
+ entry.uid or 0,
+ entry.gid or 0,
+ formatMode(entry.mode),
+ #content
+
+ )
+
+ out[#out + 1] = content
+  
+
+ if (#content % 2) == 1 then
+ out[#out + 1] = "\n"
+
+ end
+ end
+  
+ return table.concat(out)
+  end
+  
+  function ar.readFile(path)
+ if not fs.exists(path) or fs.isDir(path) then
+
+ return nil, path .. ": No such file"
+ end
+ local f = fs.open(path, "rb")
+ if not f then
+
+ return nil, "cannot open " .. path
+ end
+ local data = f.readAll()
+ f.close()
+ return ar.readArchive(data)
+  end
+  
+  function ar.writeFile(path, entries)
+ local ok, binary = pcall(ar.buildArchive, entries)
+ if not ok then
+
+ return false, tostring(binary)
+ end
+ local f = fs.open(path, "wb")
+ if not f then
+
+ return false, "cannot write " .. path
+ end
+ f.write(binary)
+ f.close()
+ return true
+  end
+  
+  -- Load Lua modules straight from an archive (no files unpacked to disk).
+  --   local load = ar.loader("/lib/drivermgrlib.a")
+  --   local usb = load("drivermgrlib.usb")   -- matches "drivermgrlib.usb.lua" or the exact name
+  function ar.loader(path, env)
+ local entries, err = ar.readFile(path)
+ if not entries then
+
+ error(err, 2)
+ end
+  
+ local sources = {}
+ for _, entry in ipairs(entries) do
+
+ sources[entry.name] = entry.content
+ end
+  
+ local cache = {}
+  
+ return function(name, ...)
+
+ if cache[name] ~= nil then
+ return cache[name]
+
+ end
+  
+
+ local src = sources[name] or sources[name .. ".lua"]
+
+ if not src then
+ error("module not in archive: " .. tostring(name), 2)
+
+ end
+  
+
+ local fn, lerr = load(src, "=" .. name, "t", env or _G)
+
+ if not fn then
+ error(lerr, 2)
+
+ end
+  
+
+ local result = fn(...)
+
+ if result == nil then
+ result = true
+
+ end
+
+ cache[name] = result
+
+ return result
+ end
+  end
+  
+  return ar
+  
  package.cfg:
   name=ltc
   ver=1.0
