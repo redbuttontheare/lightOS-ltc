@@ -4,64 +4,9 @@
 
 ## Install
 ```lua
-pkg install lua-compressor
+pkg install ltc
 ```
-
-## 1. `lc` (Lua Compressor & Runner)
-
-**Purpose:** Lossless LZSS compression for large Lua scripts while preserving comments, formatting, and original line numbers, along with transparent execution.
-
-### Synopsis
-
-```text
-lc -c <input_file> [output_file]
-lc -d <input_file> [output_file]
-lc <script> [args...]
-```
-
-### Flags & Modes
-
-| Mode / Flag | Description |
-| :--- | :--- |
-| `-c`, `--compress` | Compresses the file and prepends the `#!/bin/lc\nLCZ1` header. Overwrites the input file if no output path is specified. |
-| `-d`, `--decompress` | Decompresses an `LCZ1`-formatted file back to its original plain-text source. |
-| *(no flags)* | Decompresses the script in memory and executes it, forwarding all subsequent CLI arguments. |
-
-### Key Features
-
-* **Shell Integration:** Thanks to the `#!/bin/lc` shebang header, compressed files with execute permission (`+x`) can be invoked directly by name.
-* **Transparent Module Loading:** Inside any script executed via `lc`, `dofile()` and `loadfile()` automatically detect and decompress nested `LCZ1` files.
-
-### Usage Examples
-
-```text
-# Compress the kernel or a large utility in place
-lc -c /lightOS/kernel.lua
-
-# Compress a script into a separate file
-lc -c app.lua app.bin
-
-# Restore a compressed file to plain Lua
-lc -d app.bin app_restored.lua
-
-# Execute a compressed script with arguments
-lc app.bin --port 8080
-```
-
-### Lua Library API
-
-```lua
-local lc = dofile("/bin/lc")
-
-local packed = lc.compress(rawCode)
-if lc.isCompressed(packed) then
-    local original = lc.decompress(packed)
-end
-```
-
----
-
-## 2. `ar` (Archive Utility)
+## 1. `ar` (Archive Utility)
 
 **Purpose:** Creates, inspects, and extracts standard **UNIX `ar` (`!<arch>\n`)** binary archives (`.a`) to bundle multiple `.lua` libraries or modules into a single file.
 
@@ -87,7 +32,7 @@ ar <flags> <archive.a> [files...]
 ### Key Features
 
 * **Linux Compatibility:** Uses standard 60-byte headers with 2-byte alignment padding, making `.a` archives compatible with GNU/BSD `ar`.
-* **Extended Filenames:** Automatically uses BSD-style `#1/<length>` headers when filenames exceed 15 characters or contain spaces.
+* **Extended Filenames:** Names longer than 15 characters are stored in a GNU-style `//` name table; BSD `#1/<length>` headers can also be read.
 * **Metadata Preservation:** Preserves and restores VFS file permissions (`chmod`) during archiving and extraction.
 
 ### Usage Examples
@@ -112,7 +57,7 @@ ar dv libcore.a net.lua
 ### Lua Library API
 
 ```lua
-local ar = dofile("/bin/ar")
+local ar = dofile("/lib/ar.lua")
 
 -- Parse binary archive data into a table of file entries
 local entries, err = ar.readArchive(binaryData)

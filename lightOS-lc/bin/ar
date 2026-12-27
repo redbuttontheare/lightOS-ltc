@@ -28,11 +28,15 @@ local op = nil
 local verbose = false
 local silentCreate = false
 local autoYes = false
+local overwriteAll = false
+local badFlag = nil
+local opCount = 0
 
 for i = 1, #rawFlags do
     local c = rawFlags:sub(i, i)
     if c == "r" or c == "t" or c == "x" or c == "d" then
         op = c
+        opCount = opCount + 1
     elseif c == "v" then
         verbose = true
     elseif c == "c" then
@@ -41,6 +45,8 @@ for i = 1, #rawFlags do
         autoYes = true
     elseif c == "s" then
         -- Symbol index flag accepted for Linux CLI compatibility
+    else
+        badFlag = c
     end
 end
 
@@ -54,6 +60,16 @@ local function err(msg)
     if not autoYes then
         printError(msg)
     end
+end
+
+if badFlag then
+    err("ar: invalid option -- '" .. badFlag .. "'")
+    return
+end
+
+if opCount > 1 then
+    err("ar: only one of r, t, x, d can be used")
+    return
 end
 
 if not op then
@@ -106,25 +122,42 @@ elseif not silentCreate then
     print("ar: creating " .. archivePath)
 end
 
+-- Member names given on the command line (used by t, x, d)
+local filter = {}
+for i = 3, #args do
+    filter[args[i]] = true
+end
+local hasFilter = #args >= 3
+
+local function reportMissing()
+    local present = {}
+    for _, entry in ipairs(entries) do
+        present[entry.name] = true
+    end
+    for i = 3, #args do
+        if not present[args[i]] then
+            err("ar: no entry " .. args[i] .. " in archive")
+        end
+    end
+end
+
 -- Execute operation
 if op == "t" then
     if not autoYes then
         for _, entry in ipairs(entries) do
-            if verbose then
-                print(string.format("%o %d/%d %6d %s", entry.mode, entry.uid, entry.gid, #entry.content, entry.name))
-            else
-                print(entry.name)
+            if not hasFilter or filter[entry.name] then
+                if verbose then
+                    print(string.format("%o %d/%d %6d %s", entry.mode, entry.uid, entry.gid, #entry.content, entry.name))
+                else
+                    print(entry.name)
+                end
             end
         end
+        reportMissing()
     end
 
 elseif op == "x" then
-    local filter = {}
-    local hasFilter = false
-    for i = 3, #args do
-        filter[args[i]] = true
-        hasFilter = true
-    end
+    reportMissing()
 
     for _, entry in ipairs(entries) do
         if not hasFilter or filter[entry.name] then
@@ -137,12 +170,11 @@ elseif op == "x" then
                 if fs.exists(outPath) and fs.isDir(outPath) then
                     err("ar: cannot overwrite directory '" .. entry.name .. "'")
                     canWrite = false
-                elseif fs.exists(outPath) and not autoYes then
+                elseif fs.exists(outPath) and not autoYes and not overwriteAll then
                     write("ar: overwrite '" .. entry.name .. "'? [y/N/a]: ")
                     local ans = (read() or ""):lower()
                     if ans == "a" then
-                        autoYes = true
-                        verbose = false
+                        overwriteAll = true
                     elseif ans ~= "y" and ans ~= "yes" then
                         canWrite = false
                     end
@@ -154,7 +186,7 @@ elseif op == "x" then
                         f.write(entry.content)
                         f.close()
                         if fs.chmod and entry.mode then
-                            pcall(fs.chmod, outPath, entry.mode)
+                            pcall(fs.chmod, outPath, entry.mode % 4096)
                         end
                         if verbose then
                             print("x - " .. entry.name)
@@ -226,14 +258,15 @@ elseif op == "r" then
     end
 
 elseif op == "d" then
-    local toDelete = {}
-    for i = 3, #args do
-        toDelete[args[i]] = true
+    if not hasFilter then
+        err("ar: no member names specified")
+        return
     end
+    reportMissing()
 
     local kept = {}
     for _, entry in ipairs(entries) do
-        if toDelete[entry.name] then
+        if filter[entry.name] then
             if verbose then print("d - " .. entry.name) end
         else
             kept[#kept + 1] = entry
